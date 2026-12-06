@@ -40,6 +40,118 @@ static mp_obj_t clear(mp_obj_t buffer, mp_obj_t start, mp_obj_t end) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_3(clear_obj, clear);
 
+// QR0/QR8 cache: 2 banks x 4 register pairs, as used by ease.rs write_run.
+typedef struct {
+    uint16_t val[8];
+    bool valid[8];
+} qr_cache_t;
+
+// picoease is a built-in module, so this is just a sys.modules lookup.
+static mp_obj_t get_run(void) {
+    mp_obj_t mod = mp_import_name(MP_QSTR_picoease, mp_const_none, mp_obj_new_int(0));
+    return mp_load_attr(mod, MP_QSTR_run);
+}
+
+// Run one Casio CPU instruction (two 16-bit words) through picoease.run.
+static void run2(mp_obj_t run, int w1, int w2) {
+    mp_obj_t runargs[2];
+    runargs[0] = mp_obj_new_int(w1);
+    runargs[1] = mp_obj_new_int(w2);
+    mp_call_function_n_kw(run, 2, 0, runargs);
+}
+
+// Write len bytes at addr with EA auto-increment, 8 bytes per ST QRn and
+// 1-2 bytes for the unaligned head/tail. This is the proven ease.rs sequence.
+static void write_run(mp_obj_t run, int addr, const uint8_t *data, int len, qr_cache_t *cache) {
+    run2(run, 0xF00C, addr);
+    int i = 0;
+    while (i < len && ((addr + i) & 7)) {
+        if (((addr + i) & 1) == 0 && i + 1 < len) {
+            run2(run, data[i], 0x0100 | data[i+1]);
+            cache->valid[0] = cache->valid[1] = false;
+            run2(run, 0xE300, 0x9053); // ST ER0,[EA+]
+            i += 2;
+        } else {
+            run2(run, 0x0000, data[i]);
+            cache->valid[0] = cache->valid[1] = false;
+            run2(run, 0xE300, 0x9051); // ST R0,[EA+]
+            i += 1;
+        }
+    }
+    while (i + 8 <= len) {
+        uint16_t pairs[4];
+        for (int p = 0; p < 4; p++) {
+            pairs[p] = data[i+p*2] | (data[i+p*2+1] << 8);
+        }
+        int bank = 0, best_hits = -1, best_free = -1;
+        for (int b = 0; b < 2; b++) {
+            int hits = 0, freec = 0;
+            for (int p = 0; p < 4; p++) {
+                int s = b * 4 + p;
+                if (!cache->valid[s]) freec++;
+                else if (cache->val[s] == pairs[p]) hits++;
+            }
+            if (hits > best_hits || (hits == best_hits && freec > best_free)) {
+                best_hits = hits;
+                best_free = freec;
+                bank = b;
+            }
+        }
+        for (int p = 0; p < 4; p++) {
+            int s = bank * 4 + p;
+            if (cache->valid[s] && cache->val[s] == pairs[p]) continue;
+            int reg = bank * 8 + p * 2;
+            run2(run, (reg << 8) | data[i+p*2], ((reg + 1) << 8) | data[i+p*2+1]);
+            cache->val[s] = pairs[p];
+            cache->valid[s] = true;
+        }
+        run2(run, 0xE300, bank == 0 ? 0x9057 : 0x9857); // ST QR0/QR8,[EA+]
+        i += 8;
+    }
+    while (i + 1 < len) {
+        run2(run, data[i], 0x0100 | data[i+1]);
+        cache->valid[0] = cache->valid[1] = false;
+        run2(run, 0xE300, 0x9053); // ST ER0,[EA+]
+        i += 2;
+    }
+    if (i < len) {
+        run2(run, 0x0000, data[i]);
+        cache->valid[0] = cache->valid[1] = false;
+        run2(run, 0xE300, 0x9051); // ST R0,[EA+]
+    }
+}
+
+// Writes one row's changed span. Small deltas stay byte-per-byte; spans of 8+
+// changed bytes go through ST QRn, which is what makes full redraws fast.
+static void apply_row(mp_obj_t write, mp_obj_t run, int vram,
+    const uint8_t *buf, const uint8_t *oldbuf, bool oldbuf_none,
+    int i0, int x0, int x1, qr_cache_t *cache) {
+    int first = -1, last = -1, changed = 0;
+    for (int x = x0; x <= x1; x++) {
+        int i = i0 + x;
+        if (oldbuf_none || oldbuf[i] != buf[i]) {
+            if (first < 0) first = x;
+            last = x;
+            changed++;
+        }
+    }
+    if (first < 0) return;
+    if (run != mp_const_none && changed >= 8) {
+        write_run(run, vram + first, buf + i0 + first, last - first + 1, cache);
+        return;
+    }
+    for (int x = first; x <= last; x++) {
+        int i = i0 + x;
+        if (oldbuf_none || oldbuf[i] != buf[i]) {
+            mp_obj_t writeargs[2];
+            writeargs[0] = mp_obj_new_int(vram + x);
+            writeargs[1] = mp_obj_new_int(buf[i]);
+            mp_call_function_n_kw(write, 2, 0, writeargs);
+        }
+    }
+    cache->valid[0] = cache->valid[1] = false;
+}
+
 // Applies the screen buffer to the calculator
 static mp_obj_t apply(size_t n_args, const mp_obj_t *args) {
     mp_obj_t writeargs[2];
@@ -57,6 +169,7 @@ static mp_obj_t apply(size_t n_args, const mp_obj_t *args) {
     int start_y                 = INT_ARG(11);
     int end_x                   = INT_ARG(12);
     int end_y                   = INT_ARG(13);
+    mp_obj_t run                = n_args > 14 ? args[14] : get_run();
     bool oldbuf_none            = oldbuffer == mp_const_none;
     mp_buffer_info_t bufinfo;
     mp_buffer_info_t oldbufinfo;
@@ -68,33 +181,30 @@ static mp_obj_t apply(size_t n_args, const mp_obj_t *args) {
         mp_get_buffer_raise(oldbuffer, &oldbufinfo, MP_BUFFER_READ);
         oldbuf = (uint8_t *)oldbufinfo.buf;
     }
-    
+    if (start_x < 0) start_x = 0;
+    if (start_y < 0) start_y = 0;
+    if (end_x > const_width_b - 1) end_x = const_width_b - 1;
+    if (end_y > const_height - 1) end_y = const_height - 1;
+    qr_cache_t cache;
+    for (int i = 0; i < 8; i++) {
+        cache.val[i] = 0;
+        cache.valid[i] = false;
+    }
+
     WRITE(const_select, plane);
     for (int y = 0; y < const_header; y++) {
-        for (int x = 0; x < const_width_b; x++) {
-            int i = (const_height + y) * const_width_b + x;
-            if (oldbuf_none || (oldbuf[i] != buf[i])) {
-                WRITE(
-                    const_buffer + y * const_true_width_b + x,
-                    buf[i]
-                );
-            }
-        }
+        apply_row(write, run, const_buffer + y * const_true_width_b,
+            buf, oldbuf, oldbuf_none,
+            (const_height + y) * const_width_b, 0, const_width_b - 1, &cache);
     }
     for (int y = start_y; y <= end_y; y++) {
-        for (int x = start_x; x <= end_x; x++) {
-            int i = y * const_width_b + x;
-            if (oldbuf_none || (oldbuf[i] != buf[i])) {
-                WRITE(
-                    const_buffer + (y+1) * const_true_width_b + x,
-                    buf[i]
-                );
-            }
-        }
+        apply_row(write, run, const_buffer + (y+1) * const_true_width_b,
+            buf, oldbuf, oldbuf_none,
+            y * const_width_b, start_x, end_x, &cache);
     }
     return mp_const_none;
 }
-static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(apply_obj, 14, 14, apply);
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(apply_obj, 14, 15, apply);
 
 static mp_obj_t image(size_t n_args, const mp_obj_t *args) {
     mp_obj_t paintargs[5];
