@@ -25,6 +25,16 @@ empty = [
 ]
 oldbuf = None
 buf = [empty[0][0:], empty[1][0:]]
+_font_cache = {}
+
+def _font_instance(font):
+    if not callable(font):
+        return font
+    instance = _font_cache.get(font)
+    if instance is None:
+        instance = font()
+        _font_cache[font] = instance
+    return instance
 
 def in_rect(x: int, y: int, w: int, h: int) -> bool:
     return raw.in_bounds(x, y, w, h)
@@ -60,18 +70,25 @@ def paint_group(x: int, y: int, pl: int, b: int, m: bool) -> None:
 
 def set_raw(x: int, y: int, pl: int, v: bool) -> None:
     if not in_bounds(x, y): return
-    ox = x % 8
-    paint_group(x, y, pl, 1 << (7 - ox), v)
+    i = y * SCR.WIDTH_B + (x >> 3)
+    bit = 1 << (7 - (x & 7))
+    if v: buf[pl][i] |= bit
+    else:  buf[pl][i] &= ~bit
 
 def set(x: int, y: int, v: int) -> None:
     if not in_bounds(x, y): return
-    set_raw(x, y, 0, v & SCR.COLOR.BRIGHT)
-    set_raw(x, y, 1, v & SCR.COLOR.DARK)
+    i = y * SCR.WIDTH_B + (x >> 3)
+    bit = 1 << (7 - (x & 7))
+    if v & SCR.COLOR.BRIGHT: buf[0][i] |= bit
+    else:                    buf[0][i] &= ~bit
+    if v & SCR.COLOR.DARK:   buf[1][i] |= bit
+    else:                    buf[1][i] &= ~bit
 
 def set_byte(x: int, y: int, v: int) -> None:
     if not in_bounds(x, y): return
-    set_group(x, y, 0, (v & SCR.COLOR.BRIGHT) * 0xFF)
-    set_group(x, y, 1, ((v & SCR.COLOR.DARK) >> 1) * 0xFF)
+    i = y * SCR.WIDTH_B + (x >> 3)
+    buf[0][i] = 0xFF if v & SCR.COLOR.BRIGHT else 0
+    buf[1][i] = 0xFF if v & SCR.COLOR.DARK else 0
 
 def set_icon(icon: int, v: int) -> None:
     if not 0x00 <= icon <= 0x17: return
@@ -83,10 +100,11 @@ def apply() -> None:
     global buf
     for i, plane in enumerate([SCR.ENUM.SELECT.PLANE0, SCR.ENUM.SELECT.PLANE1]):
         raw.apply(calc.write, SCR.SELECT, SCR.BUFFER, SCR.WIDTH_B, SCR.TRUE_WIDTH_B, SCR.HEIGHT, SCR.HEADER, buf[i], (oldbuf[i] if oldbuf else None), plane, 0, 0, SCR.WIDTH_B, SCR.HEIGHT)
-    oldbuf = [
-        buf[0][0:],
-        buf[1][0:]
-    ]
+    if oldbuf is None:
+        oldbuf = [buf[0][0:], buf[1][0:]]
+    else:
+        oldbuf[0][:] = buf[0]
+        oldbuf[1][:] = buf[1]
 
 def apply_icons() -> None:
     global buf
@@ -101,39 +119,35 @@ def apply_icons() -> None:
                 )
 
 def line_h(x: int, y: int, l: int, v: int) -> None:
-    draw = False
+    if y < 0 or y >= SCR.HEIGHT: return
+    x1 = max(0, x)
+    x2 = min(SCR.WIDTH, x+l)
+    if x1 >= x2: return
     s = 0
-    rx = x
-    rl = x+l
-    while rx < rl:
-        if not draw:
-            draw = in_bounds(rx, y)
-        if draw:
-            if not in_bounds(rx, y): return
-            if s == 0:
-                if rx % 8:
-                    set(rx, y, v)
-                    rx += 1
-                else:
-                    s = 1
-            elif s == 1:
-                if rl-rx >= 8:
-                    set_byte(rx, y, v)
-                    rx += 8
-                else:
-                    s = 2
-            else:
+    rx = x1
+    while rx < x2:
+        if s == 0:
+            if rx % 8:
                 set(rx, y, v)
                 rx += 1
+            else:
+                s = 1
+        elif s == 1:
+            if x2-rx >= 8:
+                set_byte(rx, y, v)
+                rx += 8
+            else:
+                s = 2
+        else:
+            set(rx, y, v)
+            rx += 1
 
 def line_v(x: int, y: int, l: int, v: int) -> None:
-    draw = False
-    for oy in range(0, l):
-        if not draw:
-            draw = in_bounds(x, y+oy)
-        if draw:
-            if not in_bounds(x, y+oy): return
-            set(x, y+oy, v)
+    if x < 0 or x >= SCR.WIDTH: return
+    y1 = max(0, y)
+    y2 = min(SCR.HEIGHT, y+l)
+    for cy in range(y1, y2):
+        set(x, cy, v)
 
 def box(x: int, y: int, w: int, h: int, v: int) -> None:
     line_h(x, y, w, v)
@@ -142,13 +156,10 @@ def box(x: int, y: int, w: int, h: int, v: int) -> None:
     line_v(x+w-1, y+1, h-2, v)
 
 def rect(x: int, y: int, w: int, h: int, v: int) -> None:
-    draw = False
-    for oy in range(0, h):
-        if not draw:
-            draw = in_bounds(x, y+oy)
-        if draw:
-            if not in_bounds(x, y+oy): return
-            line_h(x, y+oy, w, v)
+    y1 = max(0, y)
+    y2 = min(SCR.HEIGHT, y+h)
+    for cy in range(y1, y2):
+        line_h(x, cy, w, v)
 
 class Image:
     def __init__(self, w: int, h: int, data: bytes) -> None:
@@ -162,13 +173,13 @@ def image(img: MonoImage, x: int, y: int, v: int) -> None:
     raw.image(x, y, img.w, img.h, v, SCR.COLOR.BRIGHT, SCR.COLOR.DARK, SCR.WIDTH, SCR.HEIGHT, paint_group, img.data)
 
 def write_char(c: str, x: int, y: int, v: int, font: Font) -> None:
-    f = font()
+    f = _font_instance(font)
     char = getattr(f, "c"+(str(hex(ord(c))))[2:].upper(), None)
     if not char: return
     image(MonoImage(f.w, f.h, char), x, y, v)
 
 def write(s: str, x: int, y: int, v: int, font: Font) -> None:
-    f = font()
+    f = _font_instance(font)
     ox = 0
     oy = 0
     for c in s:
@@ -180,5 +191,5 @@ def write(s: str, x: int, y: int, v: int, font: Font) -> None:
         elif c == "\b":
             ox -= (1 if ox > 0 else 0)
         else:
-            write_char(c, x + ox * f.w, y + oy * f.h, v, font)
+            write_char(c, x + ox * f.w, y + oy * f.h, v, f)
             ox += 1
